@@ -245,6 +245,8 @@ export class PermissionViolationError extends Error {
   operation: "publish" | "subscription";
   subject: string;
   queue?: string;
+  /** The server's exact subscription ID when removing an existing subscription. */
+  sid?: string;
 
   constructor(
     message: string,
@@ -279,7 +281,11 @@ export class PermissionViolationError extends Error {
         }
       }
     }
-    return new PermissionViolationError(s, operation, subject, queue);
+    const err = new PermissionViolationError(s, operation, subject, queue);
+    if (operation === "subscription") {
+      err.sid = s.match(/ \(sid "(.*)"\)$/)?.[1];
+    }
+    return err;
   }
 }
 

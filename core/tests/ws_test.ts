@@ -19,6 +19,7 @@ import {
   assertExists,
   assertFalse,
   assertRejects,
+  assertThrows,
 } from "@std/assert";
 
 import {
@@ -415,6 +416,412 @@ Deno.test("ws - late close of a stale transport is ignored", async () => {
 
   await nc.close();
   await ns.stop();
+});
+
+// Drive handshake and refresh replies independently of WebSocket frame boundaries.
+async function refreshPeer(opts: ConnectionOptions = {}, supported = true) {
+  let socket: WebSocket;
+  let connections = 0;
+  let lines!: ReadableStreamDefaultController<string>;
+  const reader = new ReadableStream<string>({
+    start(controller) {
+      lines = controller;
+    },
+  }).getReader();
+  const send = (line: string) =>
+    socket.send(new TextEncoder().encode(line + "\r\n"));
+  const info = (fields: Record<string, unknown>) =>
+    send(
+      "INFO " + JSON.stringify({
+        server_id: "refresh",
+        version: "2.15.0",
+        proto: 1,
+        client_id: 1,
+        max_payload: 1024,
+        jwt_refresh: supported || undefined,
+        ...fields,
+      }),
+    );
+  const server = Deno.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    onListen() {},
+  }, (req) => {
+    const upgraded = Deno.upgradeWebSocket(req);
+    socket = upgraded.socket;
+    socket.binaryType = "arraybuffer";
+    socket.onopen = () =>
+      info({ headers: true, nonce: ++connections === 1 ? "initial" : "new" });
+    const decoder = new TextDecoder();
+    let pending = "";
+    let first = true;
+    socket.onmessage = (e) => {
+      const batch = (pending + decoder.decode(e.data, { stream: true })).split(
+        "\r\n",
+      );
+      pending = batch.pop()!;
+      for (const line of batch) {
+        lines.enqueue(line);
+        if (line === "PING" && first) {
+          first = false;
+          send("PONG");
+        }
+      }
+    };
+    return upgraded.response;
+  });
+  const next = async () => {
+    const { value } = await deadline(reader.read());
+    assertExists(value);
+    return value;
+  };
+  const connect = async () => {
+    const line = await next();
+    assert(line.startsWith("CONNECT "));
+    const command = JSON.parse(line.slice("CONNECT ".length));
+    assertEquals(await next(), "PING");
+    return command;
+  };
+  // A server PING makes the client acknowledge processing every preceding line.
+  const barrier = async () => {
+    send("PING");
+    assertEquals(await next(), "PONG");
+  };
+  const nc = await wsconnect({
+    servers: "ws://127.0.0.1:" + server.addr.port,
+    reconnect: false,
+    authenticator: () => ({ jwt: "login" }),
+    ...opts,
+  }).catch(async (err) => {
+    await server.shutdown();
+    throw err;
+  });
+  return {
+    nc,
+    next,
+    connect,
+    info,
+    send,
+    barrier,
+    async [Symbol.asyncDispose]() {
+      await nc.close();
+      await server.shutdown();
+    },
+  };
+}
+
+Deno.test("ws - refresh waits for the login INFO and its own INFO and PONG", async () => {
+  const nonces: (string | undefined)[] = [];
+  await using peer = await refreshPeer({
+    noEcho: true,
+    name: "test",
+    authenticator: (nonce) => {
+      nonces.push(nonce);
+      return {
+        jwt: "user-" + nonces.length,
+        nkey: "public",
+        sig: "proof-" + nonces.length,
+      };
+    },
+  });
+  const { nc, connect, next, send, info, barrier } = peer;
+  const login = await connect();
+  assertFalse("jwt_refresh" in login);
+  assertEquals(login.headers, true);
+  assertEquals(login.no_responders, true);
+
+  const flush = nc.flush();
+  assertEquals(await next(), "PING");
+  let completed = false;
+  const refreshed = nc.refreshCredentials({ timeout: 3000 }).then(() => {
+    completed = true;
+  });
+  await barrier();
+  info({ connect_info: true });
+  const replacement = await connect();
+  assertEquals(replacement, {
+    ...login,
+    jwt: "user-2",
+    sig: "proof-2",
+    jwt_refresh: true,
+  });
+  await assertRejects(
+    () => nc.refreshCredentials(),
+    errors.InvalidOperationError,
+  );
+  info({ max_payload: 512 });
+  send("PONG");
+  await deadline(flush);
+  await barrier();
+  assertFalse(completed);
+  info({ connect_info: true, max_payload: 8 });
+  await barrier();
+  assertFalse(completed);
+  send("PONG");
+  await deadline(refreshed);
+  assertEquals(nc.info?.max_payload, 8);
+  assertThrows(
+    () => nc.publish("big", "123456789"),
+    errors.InvalidArgumentError,
+  );
+
+  info({
+    headers: false,
+    nonce: "unrelated",
+    jwt_refresh: undefined,
+    max_payload: undefined,
+  });
+  await barrier();
+  assertEquals(nc.info?.jwt_refresh, true);
+  assertEquals(nc.info?.max_payload, 8);
+  const again = nc.refreshCredentials();
+  assertEquals(await connect(), {
+    ...login,
+    jwt: "user-3",
+    sig: "proof-3",
+    jwt_refresh: true,
+  });
+  assertEquals(nonces, ["initial", "initial", "initial"]);
+  info({ connect_info: true });
+  send("PONG");
+  await deadline(again);
+});
+
+Deno.test("ws - refresh keeps the socket on async signer failure or cancellation before write", async () => {
+  const signing = deferred<void>();
+  const release = deferred<void>();
+  const failure = new Error("signing failed");
+  let attempts = 0;
+  await using peer = await refreshPeer({
+    authenticator: async () => {
+      switch (++attempts) {
+        case 1:
+          return { jwt: "login" };
+        case 2:
+          throw failure;
+        default:
+          signing.resolve();
+          await release;
+          return { jwt: "late" };
+      }
+    },
+  });
+  const { nc, connect, info, send, next, barrier } = peer;
+  await connect();
+  info({ connect_info: true });
+  await barrier();
+  const err = await assertRejects(() => nc.refreshCredentials(), Error);
+  assertEquals(err.message, failure.message);
+  const ac = new AbortController();
+  const canceled = assertRejects(() =>
+    nc.refreshCredentials({ signal: ac.signal })
+  );
+  await deadline(signing);
+  ac.abort();
+  await deadline(canceled);
+  release.resolve();
+  await barrier();
+  const flush = nc.flush();
+  assertEquals(await next(), "PING");
+  send("PONG");
+  await deadline(flush);
+  assertFalse(nc.isClosed());
+});
+
+Deno.test("ws - refresh refuses unsupported servers and non-JWT logins without writing", async () => {
+  for (const supported of [false, true]) {
+    let calls = 0;
+    await using peer = await refreshPeer({
+      authenticator: () => {
+        calls++;
+        return supported ? { user: "user", pass: "" } : { jwt: "login" };
+      },
+    }, supported);
+    await peer.connect();
+    if (supported) {
+      peer.info({ connect_info: true });
+      await peer.barrier();
+    }
+    await assertRejects(
+      () => peer.nc.refreshCredentials(),
+      errors.InvalidOperationError,
+    );
+    await peer.barrier();
+    assertEquals(calls, 1);
+    assertFalse(peer.nc.isClosed());
+  }
+});
+
+Deno.test("ws - refresh validates the replacement before writing", async () => {
+  let calls = 0;
+  await using peer = await refreshPeer({
+    authenticator: () => {
+      switch (++calls) {
+        case 1:
+          return { jwt: "login" };
+        case 2:
+          return { jwt: "" };
+        case 3:
+          return { jwt: "new", nkey: "public" };
+        default:
+          return { auth_token: "other" };
+      }
+    },
+  });
+  await peer.connect();
+  peer.info({ connect_info: true });
+  await peer.barrier();
+  for (let i = 0; i < 3; i++) {
+    await assertRejects(
+      () => peer.nc.refreshCredentials(),
+      errors.InvalidArgumentError,
+    );
+  }
+  await peer.barrier();
+  assertFalse(peer.nc.isClosed());
+});
+
+Deno.test("ws - refresh rejects an authorization violation", async () => {
+  await using peer = await refreshPeer();
+  await peer.connect();
+  peer.info({ connect_info: true });
+  await peer.barrier();
+  const rejected = assertRejects(
+    () => peer.nc.refreshCredentials(),
+    errors.AuthorizationError,
+  );
+  await peer.connect();
+  peer.send("-ERR 'Authorization Violation'");
+  await deadline(rejected);
+  await deadline(peer.nc.closed());
+});
+
+Deno.test("ws - refresh stops when closing or draining during signing", async () => {
+  for (const drain of [false, true]) {
+    const signing = deferred<AbortSignal>();
+    let initial = true;
+    await using peer = await refreshPeer({
+      authenticator: (_nonce, signal) => {
+        if (initial) {
+          initial = false;
+          return { jwt: "login" };
+        }
+        signing.resolve(signal);
+        return new Promise<never>(() => {});
+      },
+    });
+    await peer.connect();
+    peer.info({ connect_info: true });
+    await peer.barrier();
+    const rejected = assertRejects(
+      () => peer.nc.refreshCredentials(),
+      drain ? errors.DrainingConnectionError : errors.ClosedConnectionError,
+    );
+    const signal = await deadline(signing);
+    const closing = drain ? peer.nc.drain() : peer.nc.close();
+    await deadline(rejected);
+    assert(signal.aborted);
+    if (drain) {
+      assertEquals(await peer.next(), "PING");
+      peer.send("PONG");
+    }
+    await deadline(closing);
+  }
+});
+
+Deno.test("ws - refresh disconnects when its PONG arrives without connect_info", async () => {
+  await using peer = await refreshPeer();
+  await peer.connect();
+  peer.info({ connect_info: true });
+  await peer.barrier();
+  const rejected = assertRejects(
+    () => peer.nc.refreshCredentials(),
+    errors.ProtocolError,
+  );
+  await peer.connect();
+  peer.info({ max_payload: 512 });
+  peer.send("PONG");
+  await deadline(rejected);
+  await deadline(peer.nc.closed());
+  assert(peer.nc.isClosed());
+});
+
+Deno.test("ws - refresh abort and timeout after CONNECT discard the socket", async () => {
+  for (const abort of [true, false]) {
+    await using peer = await refreshPeer();
+    await peer.connect();
+    peer.info({ connect_info: true });
+    await peer.barrier();
+    const ac = new AbortController();
+    const reason = new Error("canceled");
+    const rejected = assertRejects(
+      () =>
+        peer.nc.refreshCredentials(
+          abort ? { signal: ac.signal } : { timeout: 250 },
+        ),
+      abort ? Error : errors.TimeoutError,
+    );
+    await peer.connect();
+    if (abort) {
+      peer.info({ connect_info: true });
+      await peer.barrier();
+      ac.abort(reason);
+    }
+    const err = await deadline(rejected);
+    if (abort) {
+      assert(err === reason);
+    }
+    await deadline(peer.nc.closed());
+    assert(peer.nc.isClosed());
+  }
+});
+
+Deno.test("ws - refresh ignores a late signer after reconnect", async () => {
+  const signing = deferred<AbortSignal>();
+  const release = deferred<void>();
+  const nonces: (string | undefined)[] = [];
+  await using peer = await refreshPeer({
+    reconnect: true,
+    reconnectTimeWait: 1,
+    authenticator: async (nonce, signal) => {
+      nonces.push(nonce);
+      if (nonces.length === 2) {
+        signing.resolve(signal);
+        await release;
+        return { jwt: "late" };
+      }
+      return { jwt: "user-" + nonces.length };
+    },
+  });
+  await peer.connect();
+  peer.info({ connect_info: true });
+  await peer.barrier();
+  const rejected = assertRejects(
+    () => peer.nc.refreshCredentials(),
+    errors.ConnectionError,
+  );
+  const signal = await deadline(signing);
+  await reconnected(peer.nc as NatsConnectionImpl);
+  await deadline(rejected);
+  assert(signal.aborted);
+  const login = await peer.connect();
+  assertFalse("jwt_refresh" in login);
+  assertEquals(login.jwt, "user-3");
+  peer.info({ connect_info: true });
+  await peer.barrier();
+  release.resolve();
+  await peer.barrier();
+
+  const refreshed = peer.nc.refreshCredentials();
+  assertEquals(await peer.connect(), {
+    ...login,
+    jwt: "user-4",
+    jwt_refresh: true,
+  });
+  assertEquals(nonces, ["initial", "initial", "new", "new"]);
+  peer.info({ connect_info: true });
+  peer.send("PONG");
+  await deadline(refreshed);
 });
 
 // a websocket server that completes the nats handshake, then never reads

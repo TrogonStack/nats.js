@@ -39,6 +39,7 @@ import type {
   Payload,
   Publisher,
   PublishOptions,
+  RefreshCredentialsOptions,
   Replier,
   Request,
   Server,
@@ -212,7 +213,9 @@ export class SubscriptionImpl extends QueuedIteratorImpl<Msg>
       // make sure we clean up, if they didn't call unsub
       this.iterClosed.then((err: void | Error) => {
         this.closed.resolve(err);
-        this.unsubscribe();
+        if (this.protocol.subscriptions.get(this.sid) === this) {
+          this.unsubscribe();
+        }
       });
     }
   }
@@ -380,27 +383,36 @@ export class Subscriptions {
     }
   }
 
-  handleError(err: PermissionViolationError): boolean {
-    const subs = this.all();
+  handleError(err: PermissionViolationError): SubscriptionImpl | undefined {
     let sub;
     if (err.operation === "subscription") {
-      sub = subs.find((s) => {
-        return s.subject === err.subject && s.queue === err.queue;
-      });
+      const matches = (s: SubscriptionImpl) =>
+        s.subject === err.subject && s.queue === err.queue;
+      if (err.sid === undefined) {
+        sub = this.all().find(matches);
+      } else {
+        sub = this.get(Number(err.sid));
+        // SIDs are opaque. A stale or noncanonical ID must not match a sibling.
+        if (!sub || String(sub.sid) !== err.sid || !matches(sub)) {
+          return;
+        }
+      }
     } else if (err.operation === "publish") {
       // we have a no mux subscription
-      sub = subs.find((s) => {
+      sub = this.all().find((s) => {
         return s.requestSubject === err.subject;
       });
     }
     if (sub) {
-      sub.protocol.guardedCallback(sub, err, {} as Msg);
-      sub.close(err);
       this.subs.delete(sub.sid);
-      return sub !== this.mux;
+      if (sub === this.mux) {
+        sub.stop(err);
+      } else {
+        sub.protocol.guardedCallback(sub, err, {} as Msg);
+        sub.close(err);
+      }
     }
-
-    return false;
+    return sub;
   }
 
   close() {
@@ -451,6 +463,18 @@ export function parseInfo(
   return info;
 }
 
+type JwtSession = {
+  nonce?: string;
+  connect: Connect;
+  ready: boolean;
+};
+
+type CredentialRefresh = {
+  pong: Deferred<void>;
+  controller: AbortController;
+  phase: "preparing" | "sent" | "acknowledged";
+};
+
 type DialFailure = { server: string; error: Error };
 
 function isRefusedDial(err: Error): boolean {
@@ -490,6 +514,8 @@ export class ProtocolHandler implements Dispatcher<ParserEvent>, Replier {
   authPendingTs: number;
   // aborts the pending async authenticator's attempt
   authAbort?: AbortController;
+  private jwtSession?: JwtSession;
+  private refresh?: CredentialRefresh;
   info?: ServerInfo;
   muxSubscriptions: MuxSubscription;
   options: ConnectionOptions;
@@ -589,6 +615,7 @@ export class ProtocolHandler implements Dispatcher<ParserEvent>, Replier {
   }
 
   resetOutbound(): void {
+    this.endSession();
     this.outbound.reset();
     const pongs = this.pongs;
     this.pongs = [];
@@ -654,6 +681,7 @@ export class ProtocolHandler implements Dispatcher<ParserEvent>, Replier {
           return;
         }
         this.connected = false;
+        this.endSession(t.closeError || this.lastError);
         if (!this.isClosed()) {
           // if the transport gave an error use that, otherwise
           // we may have received a protocol error
@@ -666,6 +694,7 @@ export class ProtocolHandler implements Dispatcher<ParserEvent>, Replier {
   }
 
   public disconnect(): void {
+    this.endSession();
     this.dispatchStatus({ type: "staleConnection" });
     this.transport.stale = true;
     this.transport.disconnect();
@@ -673,6 +702,7 @@ export class ProtocolHandler implements Dispatcher<ParserEvent>, Replier {
 
   public reconnect(): Promise<void> {
     if (this.connected) {
+      this.endSession();
       this.dispatchStatus({
         type: "forceReconnect",
       });
@@ -1033,13 +1063,12 @@ export class ProtocolHandler implements Dispatcher<ParserEvent>, Replier {
       case errors.PermissionViolationError: {
         const pe = err as PermissionViolationError;
         const mux = this.subscriptions.getMux();
-        const isMuxPermission = mux ? pe.subject === mux.subject : false;
-        this.subscriptions.handleError(pe);
-        this.muxSubscriptions.handleError(isMuxPermission, pe);
+        const removed = this.subscriptions.handleError(pe);
+        const isMuxPermission = mux !== null && removed === mux;
         if (isMuxPermission) {
-          // remove the permission - enable it to be recreated
           this.subscriptions.setMux(null);
         }
+        this.muxSubscriptions.handleError(isMuxPermission, pe);
       }
     }
 
@@ -1069,6 +1098,7 @@ export class ProtocolHandler implements Dispatcher<ParserEvent>, Replier {
   }
 
   handleAuthError(err: UserAuthenticationExpiredError | AuthorizationError) {
+    this.endSession(err);
     if (
       (this.lastError instanceof errors.UserAuthenticationExpiredError ||
         this.lastError instanceof errors.AuthorizationError) &&
@@ -1089,9 +1119,16 @@ export class ProtocolHandler implements Dispatcher<ParserEvent>, Replier {
 
   processPong() {
     const cb = this.pongs.shift();
-    if (cb) {
-      cb.resolve();
+    if (cb && cb === this.refresh?.pong) {
+      if (this.refresh.phase !== "acknowledged") {
+        this.cancelRefresh(
+          new errors.ProtocolError("missing refresh connect_info"),
+        );
+        return;
+      }
+      this.refresh = undefined;
     }
+    cb?.resolve();
   }
 
   // the info was checked whole by parseInfo, so applying it can't fail
@@ -1099,6 +1136,12 @@ export class ProtocolHandler implements Dispatcher<ParserEvent>, Replier {
   processInfo(info: ServerInfo, ignoreClusterUpdates: boolean) {
     // infoReceived is set below, so this is the connection's first info
     const firstInfo = !this.infoReceived;
+    if (!firstInfo && this.info) {
+      if (info.jwt_refresh === undefined && this.info.jwt_refresh === true) {
+        info.jwt_refresh = true;
+      }
+      info.max_payload ??= this.info.max_payload;
+    }
     this.info = info;
     // an info without connect_urls removes the servers gossiped earlier, so
     // an ignored info doesn't update the servers: on a reconnect, the ones
@@ -1152,6 +1195,24 @@ export class ProtocolHandler implements Dispatcher<ParserEvent>, Replier {
         this.close(ensureError("authenticator", err)).catch();
       }
     }
+    if (!firstInfo && this.jwtSession) {
+      if (info.jwt_refresh !== true) {
+        this.jwtSession = undefined;
+        this.cancelRefresh(
+          new errors.InvalidOperationError("jwt_refresh unavailable"),
+        );
+      } else if (info.connect_info === true) {
+        if (!this.jwtSession.ready) {
+          // The initial CONNECT's INFO can follow its PONG.
+          this.jwtSession.ready = true;
+          if (this.refresh) {
+            this.sendRefresh(this.jwtSession, this.refresh);
+          }
+        } else if (this.refresh?.phase === "sent") {
+          this.refresh.phase = "acknowledged";
+        }
+      }
+    }
     if (updates) {
       const { added, deleted } = updates;
 
@@ -1175,11 +1236,139 @@ export class ProtocolHandler implements Dispatcher<ParserEvent>, Replier {
       c.headers = true;
       c.no_responders = true;
     }
+    if (
+      info.jwt_refresh === true && info.proto >= 1 && c.jwt &&
+      !c.user && !c.pass && !c.auth_token
+    ) {
+      // Snapshot the negotiated settings without retaining credentials.
+      const connect = new Connect({ version, lang }, this.options);
+      connect.headers = c.headers;
+      connect.no_responders = c.no_responders;
+      this.jwtSession = { nonce: info.nonce, connect, ready: false };
+    }
     const cs = JSON.stringify(c);
     this.transport.send(
       encode(`CONNECT ${cs}${CR_LF}`),
     );
     this.transport.send(PING_CMD);
+  }
+
+  async refreshCredentials(
+    opts: RefreshCredentialsOptions = {},
+  ): Promise<void> {
+    if (this._closing || this.isClosed()) {
+      throw new errors.ClosedConnectionError();
+    }
+    if (this.isDraining()) {
+      throw new errors.DrainingConnectionError();
+    }
+    if (!this.connected || this.transport.isClosed || !this.jwtSession) {
+      throw new errors.InvalidOperationError(
+        "jwt_refresh requires a connected direct JWT session",
+      );
+    }
+    if (this.refresh) {
+      throw new errors.InvalidOperationError("credential refresh in progress");
+    }
+    const { timeout = this.options.timeout!, signal } = opts;
+    if (!Number.isFinite(timeout) || timeout <= 0) {
+      throw InvalidArgumentError.format("timeout", "must be a positive number");
+    }
+    signal?.throwIfAborted();
+    const refresh: CredentialRefresh = {
+      pong: deferred<void>(),
+      controller: new AbortController(),
+      phase: "preparing",
+    };
+    this.refresh = refresh;
+    const abort = () => {
+      if (this.refresh === refresh) {
+        this.cancelRefresh(signal!.reason);
+      }
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+    const timer = setTimeout(
+      () => this.cancelRefresh(new errors.TimeoutError()),
+      timeout,
+    );
+    try {
+      if (this.jwtSession.ready) {
+        this.sendRefresh(this.jwtSession, refresh);
+      }
+      await refresh.pong;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+    }
+  }
+
+  private async sendRefresh(session: JwtSession, refresh: CredentialRefresh) {
+    try {
+      const fn = this.options.authenticator;
+      const result = typeof fn === "function"
+        ? fn(session.nonce, refresh.controller.signal)
+        : undefined;
+      // Release this connection even when an abandoned signer never settles.
+      const auth = isAsyncAuth(result)
+        ? await Promise.race([result, refresh.pong])
+        : result;
+      if (refresh !== this.refresh) {
+        return;
+      }
+      if (
+        !auth || !("jwt" in auth) || typeof auth.jwt !== "string" ||
+        !auth.jwt.trim() || "user" in auth || "pass" in auth ||
+        "auth_token" in auth
+      ) {
+        throw InvalidArgumentError.format(
+          "authenticator",
+          "must return JWT credentials",
+        );
+      }
+      const { jwt, nkey, sig } = auth;
+      if (
+        (nkey && !sig) || (nkey !== undefined && typeof nkey !== "string") ||
+        (sig !== undefined && typeof sig !== "string")
+      ) {
+        throw InvalidArgumentError.format("authenticator", "invalid JWT proof");
+      }
+      const connect = { ...session.connect, jwt, nkey, sig, jwt_refresh: true };
+      const frame = encode(`CONNECT ${JSON.stringify(connect)}${CR_LF}`);
+      // Queue both commands behind any earlier writes. flush registers this
+      // PING in the same FIFO used by heartbeats and user-initiated flushes.
+      refresh.phase = "sent";
+      this.outbound.fill(frame);
+      this.flush(refresh.pong);
+    } catch (err) {
+      if (refresh === this.refresh) {
+        this.cancelRefresh(ensureError("authenticator", err));
+      }
+    }
+  }
+
+  private cancelRefresh(err: unknown, disconnect = true) {
+    const refresh = this.refresh;
+    if (!refresh) {
+      return;
+    }
+    this.refresh = undefined;
+    // Once CONNECT is sent, the grant is unknown until the matching PONG.
+    if (disconnect && refresh.phase !== "preparing") {
+      this.jwtSession = undefined;
+      this.transport.disconnect();
+    }
+    refresh.pong.reject(err);
+    refresh.controller.abort();
+  }
+
+  private endSession(err?: Error) {
+    this.jwtSession = undefined;
+    if (this.refresh) {
+      this.cancelRefresh(
+        err ?? new errors.ConnectionError("connection disconnected"),
+        false,
+      );
+    }
   }
 
   push(e: ParserEvent): void {
@@ -1231,6 +1420,7 @@ export class ProtocolHandler implements Dispatcher<ParserEvent>, Replier {
       { cause },
     );
     this.lastError = err;
+    this.endSession(err);
     this.dispatchStatus({ type: "error", error: err });
     if (this.connectError) {
       this.connectError(err);
@@ -1442,6 +1632,7 @@ export class ProtocolHandler implements Dispatcher<ParserEvent>, Replier {
       return;
     }
     this._closing = true;
+    this.endSession(err ?? new errors.ClosedConnectionError());
     this.abortAuth();
     // concurrent close() calls wait on closed - always resolve it
     try {
@@ -1512,6 +1703,9 @@ export class ProtocolHandler implements Dispatcher<ParserEvent>, Replier {
 
   async drain(): Promise<void> {
     this._draining = true;
+    if (this.refresh?.phase === "preparing") {
+      this.cancelRefresh(new errors.DrainingConnectionError());
+    }
     const subs = this.subscriptions.all();
     const promises: Promise<void>[] = [];
     subs.forEach((sub: Subscription) => {

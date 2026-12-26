@@ -158,6 +158,10 @@ export type SubscriptionOptions = SubOpts<Msg>;
  * ServerInfo represents information from the connected server
  */
 export interface ServerInfo {
+  /** The server supports in-place refresh of direct user JWT logins. */
+  jwt_refresh?: boolean;
+  /** This INFO acknowledges a CONNECT. */
+  connect_info?: boolean;
   /**
    * True if the server requires authentication
    */
@@ -609,6 +613,16 @@ export interface NatsConnection {
   reconnect(): Promise<void>;
 
   /**
+   * Reread the configured authenticator and replace a direct user JWT on
+   * this connection. Requires a server advertising jwt_refresh. Do not use
+   * with auth callout. Concurrent refreshes are rejected.
+   * Resolves after the server has applied permissions and limits. Cancellation
+   * or timeout after sending credentials disconnects the transport because
+   * the outcome is unknown.
+   */
+  refreshCredentials(opts?: RefreshCredentialsOptions): Promise<void>;
+
+  /**
    * Replace the client's server pool with the provided list, handled as
    * the `servers` option is. If the client is connected to a server that is
    * on the new list, the connection is kept; if its server isn't on the
@@ -1036,6 +1050,13 @@ export type Auth = NoAuth | TokenAuth | UserPass | NKeyAuth | JwtAuth;
  */
 export interface Authenticator {
   (nonce?: string, signal?: AbortSignal): Auth | Promise<Auth>;
+}
+
+export interface RefreshCredentialsOptions {
+  /** Milliseconds including the authenticator. Defaults to the connect timeout. */
+  timeout?: number;
+  /** Cancels this refresh, including a pending asynchronous authenticator. */
+  signal?: AbortSignal;
 }
 
 export interface ConnectionOptions {

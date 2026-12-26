@@ -169,14 +169,9 @@ export function credsAuthenticator(
     return { jwt, seed };
   };
 
-  const jwtFn = () => {
-    const { jwt } = parse();
-    return jwt;
+  return (nonce?: string) => {
+    // A rotating source must supply the JWT and signing key in one read.
+    const { jwt, seed } = parse();
+    return jwtAuthenticator(jwt, seed)(nonce);
   };
-  const nkeyFn = () => {
-    const { seed } = parse();
-    return seed;
-  };
-
-  return jwtAuthenticator(jwtFn, nkeyFn);
 }

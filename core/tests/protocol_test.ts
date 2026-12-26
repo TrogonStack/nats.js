@@ -237,6 +237,112 @@ async function withTransports(
   }
 }
 
+function subscriptionViolation(
+  p: ProtocolHandler,
+  subject: string,
+  sid?: string,
+  queue?: string,
+) {
+  const group = queue ? ` using queue "${queue}"` : "";
+  const id = sid !== undefined ? ` (sid "${sid}")` : "";
+  p.parser.parse(new TextEncoder().encode(
+    `-ERR 'Permissions Violation for Subscription to "${subject}"${group}${id}'\r\n`,
+  ));
+}
+
+Deno.test("protocol - permissions remove only the exact duplicate SID", async () => {
+  const t = fakeTransport();
+  await withTransports([t], async (p) => {
+    await p.dial(p.server);
+    const kept = p.subscriptions.add(new SubscriptionImpl(p, "room"));
+    const removed = p.subscriptions.add(new SubscriptionImpl(p, "room"));
+    const queue = "workers";
+    const worker = p.subscriptions.add(
+      new SubscriptionImpl(p, "room", { queue }),
+    );
+    const calls: Error[] = [];
+    const other = p.subscriptions.add(
+      new SubscriptionImpl(p, "room", {
+        queue,
+        callback: (err) => {
+          calls.push(err!);
+        },
+      }),
+    );
+    const reader = removed[Symbol.asyncIterator]();
+    const pending = reader.next();
+    const statuses = new QueuedIteratorImpl<Status>();
+    p.listeners.push(statuses);
+    const events = statuses[Symbol.asyncIterator]();
+
+    subscriptionViolation(p, "room", String(other.sid), queue);
+    subscriptionViolation(p, "room", String(other.sid), queue);
+    assertEquals(calls.length, 1);
+    assert(calls[0] instanceof errors.PermissionViolationError);
+    assertEquals(await other.closed, calls[0]);
+    assert(other.isClosed());
+    assertFalse(worker.isClosed());
+    subscriptionViolation(p, "room", String(removed.sid));
+    const err = await assertRejects(
+      () => pending,
+      errors.PermissionViolationError,
+    );
+    assertEquals(await removed.closed, err);
+    assert((await reader.next()).done);
+    assertFalse(kept.isClosed());
+    for (const sid of [other.sid, other.sid, removed.sid]) {
+      const { value } = await events.next();
+      assert(value.type === "error");
+      assert(value.error instanceof errors.PermissionViolationError);
+      assertEquals(value.error.sid, String(sid));
+    }
+    let replay = "";
+    t.send = (frame) => {
+      replay += new TextDecoder().decode(frame);
+    };
+    p.sendSubscriptions();
+    assertEquals(
+      replay,
+      `SUB room ${kept.sid}\r\nSUB room workers ${worker.sid}\r\n`,
+    );
+
+    subscriptionViolation(p, "room", undefined, queue);
+    assert(await worker.closed instanceof errors.PermissionViolationError);
+    assertFalse(kept.isClosed());
+  });
+});
+
+Deno.test("protocol - stale or mismatched SIDs leave the mux and other subscriptions active", async () => {
+  await withTransports([fakeTransport()], async (p) => {
+    await p.dial(p.server);
+    const request = new RequestOne(p.muxSubscriptions, "service");
+    p.request(request);
+    const rejected = assertRejects(() => request.deferred, errors.RequestError);
+    const mux = p.subscriptions.getMux()!;
+    const sub = p.subscriptions.add(new SubscriptionImpl(p, mux.subject));
+    const group = p.subscriptions.add(
+      new SubscriptionImpl(p, mux.subject, { queue: "q" }),
+    );
+    for (const sid of ["unknown", "0" + mux.sid, String(group.sid)]) {
+      subscriptionViolation(p, mux.subject, sid);
+    }
+    subscriptionViolation(p, "other", String(mux.sid));
+    subscriptionViolation(p, mux.subject, String(mux.sid), "q");
+    subscriptionViolation(p, mux.subject, String(group.sid), "other");
+    assertEquals(p.subscriptions.size(), 3);
+    subscriptionViolation(p, mux.subject, String(sub.sid));
+    assert(sub.isClosed());
+    assert(p.subscriptions.getMux() === mux);
+    assertEquals(p.muxSubscriptions.size(), 1);
+
+    subscriptionViolation(p, mux.subject, String(mux.sid));
+    await rejected;
+    assertEquals(p.subscriptions.getMux(), null);
+    assertEquals(p.muxSubscriptions.size(), 0);
+    assertFalse(group.isClosed());
+  });
+});
+
 Deno.test("protocol - dial rejects a transport closed after handshake", async () => {
   const boom = new Error("boom");
   const dead = fakeTransport((t) => t.kill(boom));

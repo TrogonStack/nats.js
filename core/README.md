@@ -735,6 +735,50 @@ in a row stop reconnecting unless `ignoreAuthErrorAbort` is set. Only do work in
 an async authenticator that depends on the nonce - fetch anything else before
 connecting.
 
+### Refresh a direct user JWT
+
+On a server advertising `jwt_refresh`, call `refreshCredentials()` to reread the
+connection's authenticator without reconnecting. Use a dynamic source that
+supplies the current credentials on both refresh and reconnect.
+
+```javascript
+let currentCredentials = await loadCredentials();
+const nc = await wsconnect({
+  servers: url,
+  authenticator: credsAuthenticator(() => currentCredentials),
+});
+
+// Replace the entire credentials file in memory before refreshing.
+currentCredentials = await loadCredentials();
+if (nc.info?.jwt_refresh) {
+  await nc.refreshCredentials({ timeout: 3000 });
+} else {
+  await nc.reconnect();
+}
+```
+
+Use this only for direct user JWT logins in the same account. A new user key is
+allowed. The server advertises its capability before identifying the user.
+Applications using auth callout or WebSocket cookies must reconnect to change
+credentials. Protect the connection with TLS and keep protocol debugging off
+when using real credentials.
+
+The promise resolves after the server acknowledges the new permissions and
+limits. Await it before publishing anything that requires the new grant. A
+concurrent refresh fails with `InvalidOperationError`. The optional `timeout` in
+milliseconds defaults to the connection timeout. Pass an `AbortSignal` as
+`signal` to cancel. A local failure before sending credentials leaves the
+session open. After sending, a timeout or cancellation disconnects the transport
+because the outcome is unknown. Server rejection follows the normal disconnect
+and reconnect policy.
+
+Allowed subscriptions stay active. When the server revokes a subscription, its
+iterator or callback receives a `PermissionViolationError` and its `closed`
+promise resolves with the error. The error's optional `sid` identifies the
+removed subscription, even when multiple subscriptions share a subject and
+queue. This also works for server-initiated permission changes. Reconnecting
+does not restore removed subscriptions. Subscribe again if access returns.
+
 ### Flush
 
 Flush sends a `PING` protocol message to the server. When the server responds
