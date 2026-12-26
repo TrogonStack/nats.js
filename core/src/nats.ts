@@ -34,6 +34,7 @@ import type {
   Payload,
   PublishOptions,
   QueuedIterator,
+  RefreshCredentialsOptions,
   RequestManyOptions,
   RequestOptions,
   Server,
@@ -575,6 +576,10 @@ export class NatsConnectionImpl implements NatsConnection {
 
   get features(): Features {
     return this.protocol.features;
+  }
+
+  refreshCredentials(opts?: RefreshCredentialsOptions): Promise<void> {
+    return this.protocol.refreshCredentials(opts);
   }
 
   reconnect(): Promise<void> {

@@ -123,6 +123,7 @@ export type {
   ReconnectingStatus,
   ReconnectStatus,
   ReconnectToServerHandler,
+  RefreshCredentialsOptions,
   Request,
   RequestManyOptions,
   RequestOptions,

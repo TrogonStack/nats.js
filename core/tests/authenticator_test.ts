@@ -265,6 +265,75 @@ Deno.test("authenticator - creds fn", async () => {
   await testAuthenticatorFn(authenticator, conf);
 });
 
+Deno.test("authenticator - refresh reads each signed credential pair once and retains allowed SIDs", async () => {
+  const operator = nkeys.createOperator();
+  const account = nkeys.createAccount();
+  const user = nkeys.createUser();
+  const next = nkeys.createUser();
+  let creds = fmtCreds(await encodeUser("first", user, account, {}), user);
+  let reads = 0;
+  await using ctx = await setup({
+    operator: await encodeOperator("operator", operator),
+    resolver: "MEMORY",
+    resolver_preload: {
+      [account.getPublicKey()]: await encodeAccount("account", account, {
+        limits: { conn: -1, subs: -1, payload: -1 },
+      }, { signer: operator }),
+    },
+  }, {
+    authenticator: credsAuthenticator(() => {
+      reads++;
+      return creds;
+    }),
+  });
+  const { nc, ns } = ctx;
+  assertEquals(reads, 1);
+  const cid = nc.info!.client_id;
+  const kept = nc.subscribe("kept", { max: 2 });
+  const removed = nc.subscribe("removed");
+  nc.publish("kept", "before");
+  await nc.flush();
+  if (!nc.info?.jwt_refresh) {
+    await assertRejects(
+      () => nc.refreshCredentials(),
+      errors.InvalidOperationError,
+    );
+    assertEquals(reads, 1);
+    assertEquals(nc.isClosed(), false);
+    return;
+  }
+
+  creds = fmtCreds(
+    await encodeUser("next", next, account, {
+      sub: { deny: ["removed"] },
+    }),
+    next,
+  );
+  await nc.refreshCredentials();
+  assertEquals(reads, 2);
+  assertEquals(nc.info?.client_id, cid);
+  const err = await deadline(removed.closed);
+  assertInstanceOf(err, errors.PermissionViolationError);
+  assertEquals(err.sid, String(removed.getID()));
+  const [conn] = (await ns.connz(cid, "detail")).connections;
+  assertEquals(conn.subscriptions, 1);
+  const [sub] = conn.subscriptions_list_detail!;
+  assertEquals(sub.sid, String(kept.getID()));
+  assertEquals(sub.msgs, 1);
+  nc.publish("kept", "after");
+  await nc.flush();
+  assertEquals(kept.getReceived(), 2);
+
+  // Restoring access on a new login must not replay removed interest.
+  creds = fmtCreds(await encodeUser("first", user, account, {}), user);
+  const cycle = disconnectReconnect(nc);
+  await nc.reconnect();
+  await deadline(cycle, 4000);
+  await nc.flush();
+  const [reconnected] = (await ns.connz(nc.info!.client_id)).connections;
+  assertEquals(reconnected.subscriptions, 0);
+});
+
 Deno.test("authenticator - bad creds", () => {
   assertThrows(
     () => {
